@@ -1,0 +1,1476 @@
+# Copyright 2026 the MiniMax AI Team and HuggingFace Team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""MiniMax M4: vision tower + M4 (mixed sparse/dense MoE) text backbone."""
+
+from collections import deque
+from collections.abc import Callable
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from huggingface_hub.dataclasses import strict
+
+from ... import initialization as init
+from ...activations import ACT2FN
+from ...cache_utils import Cache, DynamicCache, DynamicLayer, StaticLayer
+from ...configuration_utils import PreTrainedConfig
+from ...masking_utils import create_causal_mask
+from ...modeling_outputs import BaseModelOutputWithPooling, MoeModelOutputWithPast
+from ...modeling_rope_utils import RopeParameters
+from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
+from ...processing_utils import Unpack
+from ...utils import TransformersKwargs, auto_docstring, logging, torch_compilable_check
+from ...utils.generic import can_return_tuple, merge_with_config_defaults
+from ...utils.import_utils import is_torchdynamo_compiling
+from ...utils.output_capturing import capture_outputs
+from ..auto import AutoConfig
+from ..clip.modeling_clip import CLIPMLP, CLIPAttention, CLIPEncoderLayer
+from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts
+from ..gemma3.modeling_gemma3 import Gemma3RMSNorm
+from ..laguna.modeling_laguna import LagunaSparseMoeBlock
+from ..llama.modeling_llama import eager_attention_forward
+from ..llava.modeling_llava import (
+    LlavaCausalLMOutputWithPast,
+    LlavaForConditionalGeneration,
+    LlavaModel,
+    LlavaModelOutputWithPast,
+)
+from ..minimax_m2.configuration_minimax_m2 import MiniMaxM2Config
+from ..minimax_m2.modeling_minimax_m2 import (
+    MiniMaxM2Attention,
+    MiniMaxM2ForCausalLM,
+    MiniMaxM2Model,
+    MiniMaxM2PreTrainedModel,
+    MiniMaxM2RotaryEmbedding,
+    MiniMaxM2TopKRouter,
+    apply_rotary_pos_emb,
+)
+from ..mixtral.modeling_mixtral import MixtralDecoderLayer
+from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VisionPatchEmbed
+from ..qwen2_vl.processing_qwen2_vl import Qwen2VLProcessor, Qwen2VLProcessorKwargs
+
+
+logger = logging.get_logger(__name__)
+
+
+@auto_docstring(checkpoint="MiniMaxAI/MiniMax-M4")
+@strict
+class MiniMaxM4TextConfig(MiniMaxM2Config):
+    r"""
+    dense_intermediate_size (`int`, *optional*, defaults to 12288):
+        Intermediate size of the dense MLP used on layers whose `mlp_layer_types` entry is `"dense"`.
+    shared_intermediate_size (`int`, *optional*, defaults to 3072):
+        Intermediate size of a single shared expert in the MoE layers.
+    rotary_dim (`int`, *optional*, defaults to 64):
+        Number of head channels rotated by RoPE; the remaining channels are passed through unchanged.
+        In MSA2 the value slice uses only the non-rotary channels (`head_dim - rotary_dim`).
+    swiglu_alpha (`float`, *optional*, defaults to 1.702):
+        Sigmoid gain of the SwiGLU-OAI activation.
+    swiglu_limit (`float`, *optional*, defaults to 7.0):
+        Clamp bound applied to the gate and up projections of the SwiGLU-OAI activation.
+    mlp_layer_types (`list[str]`, *optional*):
+        Per-layer MLP selector: `"sparse"` for a MoE block, `"dense"` for a dense MLP.
+    index_n_heads (`int`, *optional*, defaults to 16):
+        Number of heads in the multi-head indexer's dot-product scoring branch (MSA2 H_I).
+    index_head_dim (`int`, *optional*, defaults to 128):
+        Per-head channel dimension of the indexer (MSA2 d_I).
+    index_block_size (`int`, *optional*, defaults to 16):
+        Number of key tokens in a single scored block (MSA2 B).
+    index_topk_blocks (`int`, *optional*, defaults to 128):
+        Number of top-scoring key blocks each query may attend to (MSA2 k).
+    index_local_blocks (`int`, *optional*, defaults to 1):
+        Number of key blocks immediately preceding the query always kept visible / attended to.
+    index_compression_window (`int`, *optional*, defaults to 4):
+        Number of consecutive index keys merged into one compressed key by Softmax Pool (MSA2 C).
+    index_lookahead_layers (`int`, *optional*, defaults to 2):
+        Number of preceding layers to skip when sourcing the indexer's hidden-state input (MSA2 m).
+        The Index Branch of layer *n* reads the pre-MoE residual of layer *n − m*.
+    """
+
+    model_type = "minimax_m4_text"
+    base_config_key = "text_config"
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise_gather_output",
+        "layers.*.self_attn.kv_proj": "colwise_gather_output",
+        "layers.*.self_attn.o_proj": "rowwise_split_input",
+        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
+        "layers.*.mlp.experts.down_proj": "rowwise",
+        "layers.*.mlp.experts": "moe_tp_experts",
+    }
+    base_model_ep_plan = {
+        "layers.*.mlp.gate": "ep_router",
+        "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
+        "layers.*.mlp.experts.gate_up_proj_scale_inv": "grouped_gemm",
+        "layers.*.mlp.experts.down_proj": "grouped_gemm",
+        "layers.*.mlp.experts.down_proj_scale_inv": "grouped_gemm",
+        "layers.*.mlp.experts": "moe_tp_experts",
+    }
+
+    # --- Main Branch: shared-KV MQA (MSA2 §3.1) ---
+    # H_q = 128 query heads, H_kv = 1 (MQA), d_h = 256.
+    # A single cached vector c_j serves as both key (full d_h, RoPE on first
+    # rotary_dim channels) and value (non-rotary d_h - rotary_dim channels).
+    hidden_size: int = 6144
+    intermediate_size: int = 3072
+    dense_intermediate_size: int = 12288
+    shared_intermediate_size: int = 3072
+    num_hidden_layers: int = 60
+    num_attention_heads: int = 128
+    num_key_value_heads: int = 1
+    head_dim: int = 256
+    max_position_embeddings: int = 524288
+    vocab_size: int = 200064
+    rms_norm_eps: float = 1e-06
+    num_local_experts: int = 128
+    num_experts_per_tok: int = 4
+    routed_scaling_factor: float = 2.0
+    rotary_dim: int = 64
+    swiglu_alpha: float = 1.702
+    swiglu_limit: float = 7.0
+    mlp_layer_types: list[str] | None = None
+    # --- Index Branch: multi-head indexer (MSA2 §3.2) ---
+    index_n_heads: int = 16
+    index_head_dim: int = 128
+    index_block_size: int = 16
+    index_topk_blocks: int = 128
+    index_local_blocks: int = 1
+    # --- Index-key compression (MSA2 §3.4) ---
+    index_compression_window: int = 4
+    # --- Indexer lookahead (MSA2 §3.3) ---
+    index_lookahead_layers: int = 2
+    layer_types: list[str] | None = None
+    tie_word_embeddings: bool = False
+    pad_token_id: int | None = None
+    bos_token_id: int | None = 200034
+    eos_token_id: int | list[int] | None = 200020
+    rope_parameters: RopeParameters | dict | None = None
+
+    def __post_init__(self, **kwargs):
+        sparse_cfg = kwargs.pop("sparse_attention_config", None) or {}
+        moe_layer_freq = kwargs.pop("moe_layer_freq", None)
+        PreTrainedConfig.__post_init__(self, **kwargs)
+        # Checkpoint declares "swigluoai", but the gate is computed inline from swiglu_alpha/limit; hidden_act
+        # is only the pointwise fallback and must be a real ACT2FN key, so normalize it to silu.
+        self.hidden_act = "silu"
+
+        # NOTE: MSA2 §3.1.3 uses partial RoPE (first `rotary_dim` of `head_dim` channels only) on the
+        # Main Branch, but FULL RoPE on the Index Branch (d_I = `index_head_dim`).  We therefore keep
+        # `partial_rotary_factor` at its default 1.0 so the shared `MiniMaxM2RotaryEmbedding` emits
+        # full `head_dim`-wide cos/sin, and slice to `rotary_dim` *inside* `MiniMaxM4Attention.forward`
+        # before calling `apply_rotary_pos_emb`.  The Indexer slices cos/sin to `index_head_dim` for
+        # its own full-RoPE branch, so both branches get the right width from one shared embedding.
+
+        for flat, legacy in {
+            "index_n_heads": "sparse_num_index_heads",
+            "index_head_dim": "sparse_index_dim",
+            "index_block_size": "sparse_block_size",
+            "index_topk_blocks": "sparse_topk_blocks",
+            "index_local_blocks": "sparse_local_block",
+        }.items():
+            if legacy in sparse_cfg:
+                setattr(self, flat, sparse_cfg[legacy])
+
+        # `layer_types` is the canonical per-layer attention dispatch: it tells
+        # `DynamicCache(config=...)` which layers want the sparse cache and tells
+        # `MiniMaxM4Attention` which layers build a sparse Lightning Indexer.
+        if self.layer_types is None and "sparse_attention_freq" in sparse_cfg:
+            self.layer_types = [
+                "minimax_m4_sparse" if f else "full_attention" for f in sparse_cfg["sparse_attention_freq"]
+            ]
+        if self.layer_types is None:
+            self.layer_types = ["full_attention"] * self.num_hidden_layers
+
+        # `mlp_layer_types` is the per-layer MLP dispatch read by `MiniMaxM4DecoderLayer`:
+        if self.mlp_layer_types is None and moe_layer_freq is not None:
+            self.mlp_layer_types = ["sparse" if f else "dense" for f in moe_layer_freq]
+        if self.mlp_layer_types is None:
+            self.mlp_layer_types = ["sparse"] * self.num_hidden_layers
+
+
+@auto_docstring(checkpoint="MiniMaxAI/MiniMax-M4")
+@strict
+class MiniMaxM4VisionConfig(PreTrainedConfig):
+    r"""
+    rope_parameters (`RopeParameters`, *optional*):
+        Standard RoPE configuration for the vision tower's 3D rotary position embedding.
+    """
+
+    model_type = "minimax_m4_vision"
+    base_config_key = "vision_config"
+    default_theta = 10000.0
+
+    hidden_size: int = 1280
+    intermediate_size: int = 5120
+    num_hidden_layers: int = 32
+    num_attention_heads: int = 16
+    num_channels: int = 3
+    image_size: int = 2016
+    patch_size: int = 14
+    temporal_patch_size: int = 2
+    spatial_merge_size: int = 2
+    hidden_act: str = "gelu"
+    layer_norm_eps: float = 1e-05
+    attention_dropout: float = 0.0
+    rope_parameters: RopeParameters | dict | None = None
+    initializer_range: float = 0.02
+
+
+@auto_docstring(checkpoint="MiniMaxAI/MiniMax-M4")
+@strict
+class MiniMaxM4Config(PreTrainedConfig):
+    model_type = "minimax_m4"
+    sub_configs = {"text_config": AutoConfig, "vision_config": AutoConfig}
+    attribute_map = {
+        "image_token_id": "image_token_index",
+        "video_token_id": "video_token_index",
+    }
+
+    vision_config: dict | PreTrainedConfig | None = None
+    text_config: dict | PreTrainedConfig | None = None
+    image_token_index: int = 200025
+    video_token_index: int = 200026
+    projector_hidden_size: int = 6144
+    tie_word_embeddings: bool = False
+
+    def __post_init__(self, **kwargs):
+        if isinstance(self.vision_config, dict):
+            self.vision_config.pop("model_type", None)
+            self.vision_config = MiniMaxM4VisionConfig(**self.vision_config)
+        elif self.vision_config is None:
+            self.vision_config = MiniMaxM4VisionConfig()
+
+        if isinstance(self.text_config, dict):
+            self.text_config.pop("model_type", None)
+            self.text_config = MiniMaxM4TextConfig(**self.text_config)
+        elif self.text_config is None:
+            self.text_config = MiniMaxM4TextConfig()
+
+        if not self.tie_word_embeddings and self.text_config.tie_word_embeddings:
+            self.tie_word_embeddings = self.text_config.tie_word_embeddings
+
+        # Channel dim after grouping `spatial_merge_size**2` projected patches, consumed by the
+        # patch-merge MLP inside `MiniMaxM4MultiModalProjector`.
+        self.merged_hidden_size = self.text_config.hidden_size * (self.vision_config.spatial_merge_size**2)
+
+        super().__post_init__(**kwargs)
+
+
+class MiniMaxM4SparseCacheLayer(DynamicLayer):
+    layer_type = "minimax_m4_sparse"
+
+    def __init__(self, config: PreTrainedConfig | None = None):
+        super().__init__(config)
+        self.idx_keys: torch.Tensor | None = None
+
+    def update_index(self, idx_k: torch.Tensor) -> torch.Tensor:
+        """Append the new token's `idx_k` to the cache and return the full history."""
+        self.idx_keys = idx_k if self.idx_keys is None else torch.cat([self.idx_keys, idx_k], dim=-2)
+        return self.idx_keys
+
+    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
+        super().reorder_cache(beam_idx)
+        if self.idx_keys is not None:
+            self.idx_keys = self.idx_keys.index_select(0, beam_idx.to(self.idx_keys.device))
+
+    def batch_repeat_interleave(self, repeats: int) -> None:
+        super().batch_repeat_interleave(repeats)
+        if self.idx_keys is not None:
+            self.idx_keys = self.idx_keys.repeat_interleave(repeats, dim=0)
+
+    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        super().batch_select_indices(indices)
+        if self.idx_keys is not None:
+            self.idx_keys = self.idx_keys[indices, ...]
+
+    def crop(self, max_length: int) -> None:
+        super().crop(max_length)
+        if max_length < 0:
+            max_length = self.get_seq_length() - abs(max_length)
+        if self.idx_keys is not None and self.idx_keys.shape[-2] > max_length:
+            self.idx_keys = self.idx_keys[..., :max_length, :]
+
+
+class MiniMaxM4SparseStaticCacheLayer(StaticLayer):
+    layer_type = "minimax_m4_sparse"
+
+    def __init__(self, max_cache_len: int):
+        super().__init__(max_cache_len)
+        self.idx_keys: torch.Tensor | None = None
+        # Tensor (not int) so it can be marked as a static address for cudagraphs, like `cumulative_length`.
+        self.idx_cumulative_length = torch.tensor([0], dtype=int)
+
+    def update_index(self, idx_k: torch.Tensor) -> torch.Tensor:
+        """Write the new token's `idx_k` into the static buffer in place and return the whole buffer.
+
+        The buffer's unfilled tail holds zeros, but those slots sit at key positions ahead of every
+        current query, so the indexer's block- and token-level causal masking discards them — the
+        returned `[B, 1, max_cache_len, D]` history is therefore safe to score against directly.
+        """
+        if self.idx_keys is None:
+            self.idx_keys = torch.zeros(
+                (idx_k.shape[0], idx_k.shape[1], self.max_cache_len, idx_k.shape[-1]),
+                dtype=idx_k.dtype,
+                device=idx_k.device,
+            )
+            self.idx_cumulative_length = self.idx_cumulative_length.to(idx_k.device)
+            if not is_torchdynamo_compiling():
+                torch._dynamo.mark_static_address(self.idx_keys)
+                torch._dynamo.mark_static_address(self.idx_cumulative_length)
+
+        kv_len = idx_k.shape[-2]
+        cache_position = torch.arange(kv_len, device=self.idx_keys.device) + self.idx_cumulative_length
+        self.idx_cumulative_length.add_(kv_len)
+        try:
+            self.idx_keys.index_copy_(2, cache_position, idx_k)
+        except NotImplementedError:
+            # Fallback for devices like MPS where index_copy_ might not be supported.
+            self.idx_keys[:, :, cache_position] = idx_k
+        return self.idx_keys
+
+    def reset(self) -> None:
+        super().reset()
+        if self.idx_keys is not None:
+            self.idx_keys.zero_()
+        self.idx_cumulative_length.zero_()
+
+    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
+        super().reorder_cache(beam_idx)
+        if self.idx_keys is not None:
+            self.idx_keys = self.idx_keys.index_select(0, beam_idx.to(self.idx_keys.device))
+
+
+class MiniMaxM4RMSNorm(Gemma3RMSNorm):
+    """Gemma-style RMSNorm: normalizes in fp32 and scales by `weight + 1`."""
+
+
+class MiniMaxM4DenseMLP(nn.Module):
+    def __init__(self, config: MiniMaxM4TextConfig, intermediate_size: int | None = None):
+        super().__init__()
+        inter = intermediate_size if intermediate_size is not None else config.dense_intermediate_size
+        self.swiglu_alpha = config.swiglu_alpha
+        self.swiglu_limit = config.swiglu_limit
+        self.gate_up_proj = nn.Linear(config.hidden_size, 2 * inter, bias=False)
+        self.down_proj = nn.Linear(inter, config.hidden_size, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        gate_up = self.gate_up_proj(hidden_states)
+        gate, up = gate_up.chunk(2, dim=-1)
+        gate = gate.clamp(max=self.swiglu_limit)
+        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+        glu = gate * torch.sigmoid(gate * self.swiglu_alpha)
+        return self.down_proj((up + 1.0) * glu)
+
+
+class MiniMaxM4Experts(DeepseekV4Experts):
+    def __init__(self, config: MiniMaxM4TextConfig):
+        super().__init__(config)
+        self.swiglu_alpha = config.swiglu_alpha
+        self.swiglu_limit = config.swiglu_limit
+        del self.act_fn
+
+    def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
+        # same as GPT OSS, but the weights are not interleaved
+        gate, up = gate_up.chunk(2, dim=-1)
+        gate = gate.clamp(max=self.swiglu_limit)
+        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+        glu = gate * torch.sigmoid(gate * self.swiglu_alpha)
+        return (up + 1.0) * glu
+
+
+class MiniMaxM4TopKRouter(MiniMaxM2TopKRouter):
+    def __init__(self, config: MiniMaxM4TextConfig):
+        super().__init__(config)
+        self.register_buffer("e_score_correction_bias", torch.zeros(config.num_local_experts))
+
+    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        hidden_states = hidden_states.reshape(-1, self.hidden_dim)
+        router_logits = F.linear(hidden_states.to(self.weight.dtype), self.weight)
+        # Sigmoid scoring (not softmax), as in M2.
+        routing_weights = F.sigmoid(router_logits.float())
+        scores_for_choice = routing_weights + self.e_score_correction_bias
+        _, top_k_index = torch.topk(scores_for_choice, self.top_k, dim=-1, sorted=False)
+        top_k_weights = routing_weights.gather(1, top_k_index)
+        top_k_weights /= top_k_weights.sum(dim=-1, keepdim=True)
+        return router_logits, top_k_weights, top_k_index
+
+
+class MiniMaxM4SparseMoeBlock(LagunaSparseMoeBlock):
+    def __init__(self, config: MiniMaxM4TextConfig):
+        nn.Module.__init__(self)
+        self.gate = MiniMaxM4TopKRouter(config)
+        self.experts = MiniMaxM4Experts(config)
+        self.routed_scaling_factor = config.routed_scaling_factor
+        self.shared_experts = MiniMaxM4DenseMLP(config, intermediate_size=config.shared_intermediate_size)
+
+
+class MiniMaxM4RotaryEmbedding(MiniMaxM2RotaryEmbedding):
+    pass
+
+
+class MiniMaxM4Attention(MiniMaxM2Attention):
+    """MSA2 Main Branch — shared-KV MQA with a rotary-free value (§3.1).
+
+    A single ``kv_proj`` produces the cached vector ``c_j ∈ R^{d_h}`` that serves as
+    **both** the key and the value (MQA: ``num_key_value_heads = 1``, all 128 query
+    heads read the same vector).  Partial RoPE is applied to the first ``rotary_dim``
+    channels of ``c_j``; the remaining ``d_h − d_R`` channels are never rotated and
+    form the **rotary-free value** (§3.1.3):
+
+        k_j = [R_j c_j^R ; c_j^N] ∈ R^{d_h},   v_j = c_j^N ∈ R^{d_h−d_R}
+
+    The output projection therefore consumes ``num_heads × (d_h − d_R)`` channels,
+    not the full ``num_heads × d_h``.  Per-head Gemma QK-norm and the optional
+    sparse indexer selection (which requires position IDs) are inherited from M3.
+    """
+
+    def __init__(self, config: MiniMaxM4TextConfig, layer_idx: int):
+        # MSA2 §3.1 attributes are set BEFORE super().__init__ runs the parent
+        # assignments that depend on them (e.g. o_proj uses value_dim). The
+        # modular→generated converter inlines the parent __init__ and interleaves
+        # it with this body, so any attribute an override reads must be assigned
+        # here first.
+        self.num_key_value_heads = config.num_key_value_heads
+        self.rotary_dim = config.rotary_dim
+        self.value_dim = config.head_dim - self.rotary_dim
+        super().__init__(config, layer_idx)
+        # MSA2 §3.1.2 — replace the separate k_proj / v_proj with a single shared
+        # projection. We reassign (not `del`) so the converter treats these as
+        # overrides of the parent's k_proj / v_proj assignments and keeps them.
+        self.k_proj = None
+        self.v_proj = None
+        self.kv_proj = nn.Linear(config.hidden_size, config.num_key_value_heads * self.head_dim, bias=False)
+        # §3.1.3 — o_proj only reads the rotary-free value (d_v = d_h − d_R per head).
+        self.o_proj = nn.Linear(config.num_attention_heads * self.value_dim, config.hidden_size, bias=False)
+        self.q_norm = MiniMaxM4RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = MiniMaxM4RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.indexer = (
+            MiniMaxM4Indexer(config, layer_idx) if config.layer_types[layer_idx] == "minimax_m4_sparse" else None
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None,
+        past_key_values: Cache | None = None,
+        indexer_hidden_states: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+
+        # MSA2 §3.1.2 — query: full d_h with per-head QK-norm, partial RoPE on first d_R.
+        query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+
+        # MSA2 §3.1 — shared-KV: a single projection yields the cached vector c_j.
+        # k_norm is applied per-head on the single KV head (MQA, num_kv_heads = 1).
+        kv = self.kv_proj(hidden_states).view(*input_shape, self.num_key_value_heads, self.head_dim)
+        key_states = self.k_norm(kv).transpose(1, 2)  # [B, num_kv, S, d_h]
+
+        cos, sin = position_embeddings
+        # MSA2 §3.1.3 — partial RoPE: rotate only the first `rotary_dim` channels of the
+        # Main Branch.  `apply_rotary_pos_emb` reads `rotary_dim = cos.shape[-1]`, so by
+        # passing a cos/sin sliced to `rotary_dim` we leave the remaining (rotary-free
+        # value) channels untouched.  The Index Branch uses the full `index_head_dim`-wide
+        # cos/sin for its own RoPE (see `MiniMaxM4Indexer.forward`).
+        query_states, key_states = apply_rotary_pos_emb(
+            query_states, key_states, cos[..., : self.rotary_dim], sin[..., : self.rotary_dim]
+        )
+
+        # MSA2 §3.1.3 — rotary-free value: v_j = c_j^N = c_j[d_R:].  Because RoPE only
+        # touches the first d_R channels, this slice is identical before and after the
+        # rotation above.
+        value_states = key_states[..., self.rotary_dim:]  # [B, num_kv, S, d_h - d_R]
+
+        if past_key_values is not None:
+            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+
+        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, eager_attention_forward
+        )
+        block_indices = None
+        if self.indexer is not None:
+            position_ids = kwargs.get("position_ids")
+            if position_ids is None:
+                position_ids = torch.arange(
+                    key_states.shape[2] - query_states.shape[2], key_states.shape[2], device=query_states.device
+                )
+            position_ids = (position_ids if position_ids.ndim > 1 else position_ids.unsqueeze(0)).expand(
+                query_states.shape[0], -1
+            )
+            # MSA 2 indexer lookahead: the Index Branch scores a *different* residual stream than the
+            # Main Branch. `indexer_hidden_states` is the detached, pre-attention-normed state of an
+            # earlier layer (see `MiniMaxM4DecoderLayer`); when absent (lookahead disabled or a non-
+            # sparse layer) the indexer falls back to this layer's own normed input, i.e. MSA 1 behaviour.
+            indexer_input = indexer_hidden_states if indexer_hidden_states is not None else hidden_states
+            block_indices = self.indexer(indexer_input, position_embeddings, past_key_values, position_ids)
+            if self.config._attn_implementation in ("eager", "sdpa"):
+                attention_mask = self.indexer.build_block_mask(
+                    block_indices,
+                    attention_mask,
+                    key_states.shape[2],
+                    query_states.dtype,
+                    query_states.device,
+                    position_ids,
+                )
+
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            scaling=self.scaling,
+            block_indices=block_indices,
+            **kwargs,
+        )
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        return self.o_proj(attn_output), attn_weights
+
+
+class MiniMaxM4Indexer(nn.Module):
+    r"""MSA2 Index Branch — multi-head exp-free indexer with Softmax Pool key
+    compression (§3.2 + §3.4).
+
+    ``index_n_heads`` (H_I = 16) index query heads share a single index key head
+    of dimension ``index_head_dim`` (d_I = 128).  Each query is scored against
+    every *compressed* index key with a dot-product branch, then scores are
+    reduced with an exp-free **Max-Max** over the H_I heads and the windows
+    inside each block (§3.2.1, Eq. 8):
+
+        s_{i,b} = max_h  max_{W_g ⊆ B_b}  ⟨q^I_{h,i}, k̄^I_g⟩ / √d_I
+
+    Before scoring, **Softmax Pool** (§3.4.2, Eq. 5) compresses every
+    ``index_compression_window`` (C = 4) consecutive index keys into a single
+    representative ``k̄_g = Σ_{j∈W_g} w_j k^I_j`` with weights
+    ``w_j = softmax_{j∈W_g}(⟨q̂, k^I_j⟩/√d_I)`` produced by a learnable per-layer
+    probe query ``q̂ ∈ R^{d_I}``.  Scoring then runs against ``k_len/C`` compressed
+    keys instead of ``k_len`` raw keys, cutting the index scoring cost 4×.  (The
+    raw keys are still cached and re-compressed each step; caching the compressed
+    keys directly for a 4× cache saving is a deployment-side optimisation left to
+    the static-cache path.)
+
+    Per query the top-``index_topk_blocks`` key blocks are kept plus the
+    ``index_local_blocks`` blocks immediately preceding the query (always
+    visible).  Selection happens at the granularity of a *block of keys*
+    (B = 16 tokens = B/C = 4 compressed windows) rather than individual keys.
+
+    `forward` returns the per-query selected key-block indices
+    `[B, S_q, index_topk_blocks]`. Valid indices are left-packed and `-1`
+    right-pads the unused slots (future/empty blocks), and the local boost makes
+    selections deduplicated -- the exact contract the block-sparse attention
+    kernel consumes. The eager/SDPA path instead calls `build_block_mask`, which
+    expands the indices into the dense `[B, 1, S_q, S_k]` additive mask.
+
+    Like DeepSeek-V4's indexer this is purely a *selection* branch: it has no
+    value projection and produces no residual output of its own.
+    """
+
+    def __init__(self, config: MiniMaxM4TextConfig, layer_idx: int):
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        self.head_dim = config.index_head_dim
+        self.num_heads = config.index_n_heads
+        self.block_size = config.index_block_size
+        self.topk_blocks = config.index_topk_blocks
+        self.local_blocks = config.index_local_blocks
+        self.compression_window = config.index_compression_window  # MSA2 C
+        self.windows_per_block = self.block_size // self.compression_window  # B/C
+        self.q_proj = nn.Linear(config.hidden_size, config.index_n_heads * config.index_head_dim, bias=False)
+        self.k_proj = nn.Linear(config.hidden_size, config.index_head_dim, bias=False)
+        self.q_norm = MiniMaxM4RMSNorm(config.index_head_dim, eps=config.rms_norm_eps)
+        self.k_norm = MiniMaxM4RMSNorm(config.index_head_dim, eps=config.rms_norm_eps)
+        # MSA2 §3.4.2 — learnable per-layer probe query q̂ ∈ R^{d_I}.  Initialised to
+        # zero so the Softmax Pool weights start uniform (≈ AvgPool); the window-level
+        # KL training objective (§3.4.2) calibrates it from there.
+        self.probe = nn.Parameter(torch.zeros(config.index_head_dim))
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        past_key_values: Cache | None,
+        position_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        batch, q_len, _ = hidden_states.shape
+        idx_q = self.q_proj(hidden_states).view(batch, q_len, -1, self.head_dim)
+        idx_q = self.q_norm(idx_q).transpose(1, 2)  # [B, H_idx, Sq, D]
+        idx_k = self.k_proj(hidden_states).view(batch, q_len, 1, self.head_dim)
+        idx_k = self.k_norm(idx_k).transpose(1, 2)  # [B, 1, Sq, D]
+        cos, sin = position_embeddings
+        idx_q, idx_k = apply_rotary_pos_emb(idx_q, idx_k, cos[..., : self.head_dim], sin[..., : self.head_dim])
+
+        if past_key_values is not None:
+            idx_k = past_key_values.layers[self.layer_idx].update_index(idx_k)
+
+        k_len = idx_k.shape[2]
+        C = self.compression_window
+
+        # --- MSA2 §3.4.2 Softmax Pool: compress every C keys into one ---
+        # Pad to a multiple of C so every window is complete; padded slots get
+        # zero keys and are masked to -inf in the probe softmax so they cannot
+        # contribute to the weighted sum.
+        num_windows = -(-k_len // C)
+        pad_c = num_windows * C - k_len
+        if pad_c:
+            idx_k = F.pad(idx_k, (0, 0, 0, pad_c), value=0.0)
+        idx_k_windows = idx_k.view(batch, 1, num_windows, C, self.head_dim)  # [B, 1, num_win, C, D]
+
+        # Probe logits ⟨q̂, k_j⟩ / √d_I → softmax over the C keys in each window.
+        probe_logits = (idx_k_windows.float() * self.probe.float()[None, None, None, None, :]).sum(-1)
+        probe_logits = probe_logits / (self.head_dim ** 0.5)  # [B, 1, num_win, C]
+        if pad_c:
+            pad_mask = torch.arange(C, device=idx_k.device) >= (C - pad_c)  # [C]
+            probe_logits[:, :, -1] = probe_logits[:, :, -1].masked_fill(pad_mask, float("-inf"))
+        probe_weights = torch.softmax(probe_logits, dim=-1)  # [B, 1, num_win, C]
+        # Compressed keys: k̄_g = Σ_{j∈W_g} w_j k^I_j  (Eq. 5)
+        compressed_keys = (idx_k_windows.float() * probe_weights[..., None]).sum(-2)  # [B, 1, num_win, D]
+
+        # --- MSA2 Eq. 5: score queries against compressed keys ---
+        scores = torch.matmul(idx_q.float(), compressed_keys.float().transpose(-1, -2))
+        scores = scores / (self.head_dim ** 0.5)  # [B, H_idx, S_q, num_win]
+
+        # Causal masking at the window level: window W_g spans tokens [g·C, g·C+C−1].
+        # It is causally safe only if its last token is past the query (g·C+C−1 ≤ i).
+        # The local-block boost below guarantees the query's own block is always
+        # selected, so the conservative masking of the query's window is harmless.
+        window_positions = torch.arange(num_windows, device=idx_q.device) * C  # [num_win]
+        window_last = window_positions + C - 1  # [num_win]
+        window_future = window_last[None, None, None, :] > position_ids[:, None, :, None]  # [B, 1, S_q, num_win]
+        scores = scores.masked_fill(window_future, float("-inf"))
+
+        # Each block has B/C windows; exp-free Max-Max over windows-in-block then heads (§3.2.1).
+        num_key_blocks = -(-num_windows // self.windows_per_block)
+        pad_b = num_key_blocks * self.windows_per_block - num_windows
+        if pad_b:
+            scores = F.pad(scores, (0, pad_b), value=float("-inf"))
+        scores = scores.view(batch, self.num_heads, q_len, num_key_blocks, self.windows_per_block)
+        block_scores = scores.amax(dim=-1).amax(dim=1)  # -> [B, S_q, num_key_blocks]
+
+        q_block = position_ids // self.block_size  # [B, S_q]
+
+        if self.local_blocks > 0:
+            local = torch.arange(self.local_blocks, device=idx_q.device)
+            local_idx = (q_block[..., None] - local.view(1, 1, -1)).clamp(min=0)  # [B, S_q, local]
+            block_scores.scatter_(-1, local_idx, float("inf"))
+
+        # Slots that fall on a future/empty block keep their `-inf` score, which
+        # top-k sorts to the end, so tagging them `-1` yields left-packed block
+        # indices with `-1` right-padding — the format the block-sparse kernel expects.
+        topk = min(self.topk_blocks, num_key_blocks)
+        topk_scores, topk_indices = block_scores.topk(topk, dim=-1)  # [B, S_q, topk]
+        return topk_indices.masked_fill(topk_scores == float("-inf"), -1)
+
+    def build_block_mask(
+        self,
+        block_indices: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        key_length: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        position_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        We build the full 4D attention mask (Batch, query, key, head)
+        """
+        batch, q_len, _ = block_indices.shape
+        num_key_blocks = -(-key_length // self.block_size)
+
+        # Scatter the kept blocks to `0`; `-1` slots land in a throwaway column we drop afterwards.
+        safe = block_indices.masked_fill(block_indices < 0, num_key_blocks)
+        bias = block_indices.new_full((batch, q_len, num_key_blocks + 1), float("-inf"), dtype=dtype)
+        bias.scatter_(-1, safe, 0.0)
+        bias = bias[..., :num_key_blocks]
+
+        # Broadcast the per-block keep/drop verdict back onto every key (block granularity), add head axis.
+        block_keep = (bias == 0.0).repeat_interleave(self.block_size, dim=-1)[..., :key_length].unsqueeze(1)
+
+        # Compose block-selection with the existing mask, then emit a single additive float mask.
+        if attention_mask is not None:
+            padding_mask = attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
+            keep = block_keep & padding_mask
+        else:
+            k_positions = torch.arange(key_length, device=device)
+            token_future = k_positions[None, None, None, :] > position_ids[:, None, :, None]  # [B, 1, S_q, S_k]
+            keep = block_keep & ~token_future
+        min_dtype = torch.finfo(dtype).min
+        return torch.zeros(keep.shape, dtype=dtype, device=device).masked_fill(~keep, min_dtype)
+
+
+class MiniMaxM4DecoderLayer(MixtralDecoderLayer):
+    """M4 decoder layer: per-layer dense/MoE MLP and dense/sparse attention."""
+
+    def __init__(self, config: MiniMaxM4TextConfig, layer_idx: int):
+        super().__init__(config, layer_idx)
+        self.self_attn = MiniMaxM4Attention(config, layer_idx)
+        self.mlp = (
+            MiniMaxM4SparseMoeBlock(config)
+            if config.mlp_layer_types[layer_idx] == "sparse"
+            else MiniMaxM4DenseMLP(config, intermediate_size=config.dense_intermediate_size)
+        )
+        self.input_layernorm = MiniMaxM4RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = MiniMaxM4RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Cache | None = None,
+        indexer_hidden_states: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+
+        # MSA 2 indexer lookahead (Eq. 14 in the MSA2 paper): the Index Branch of layer `n` reads the
+        # *detached* pre-MoE residual `x'_{n-m}` of an earlier layer, normalised by THIS layer's own
+        # pre-attention norm `RMSNorm_n`. When no lookahead state is supplied (the first `m` layers, or
+        # when lookahead is disabled with `index_lookahead_layers=0`) it falls back to this layer's own
+        # normed input `RMSNorm_n(x_n)`, recovering the MSA 1 behaviour. The Main Branch keeps reading
+        # its own residual stream `x_n` regardless.
+        if indexer_hidden_states is None:
+            indexer_input = hidden_states.detach()
+        else:
+            indexer_input = self.input_layernorm(indexer_hidden_states.detach())
+
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            indexer_hidden_states=indexer_input,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            **kwargs,
+        )
+        # `x'_n`: residual after the attention block and before the MoE block. This is the state tapped
+        # by the Index Branch of layer `n+m`, so it is returned alongside the layer output.
+        hidden_states = residual + hidden_states
+        pre_moe_residual = hidden_states
+        residual = hidden_states
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = residual + hidden_states
+        return hidden_states, pre_moe_residual
+
+
+class MiniMaxM4PreTrainedModel(MiniMaxM2PreTrainedModel):
+    config: MiniMaxM4Config | MiniMaxM4TextConfig
+    base_model_prefix = "model"
+    _no_split_modules = ["MiniMaxM4DecoderLayer", "MiniMaxM4VisionEncoderLayer"]
+    input_modalities = ("image", "video", "text")
+    _keys_to_ignore_on_load_unexpected = [r"(^|\.)mtp\..*"]
+    _supports_flash_attn = False
+    _supports_sdpa = True
+    _supports_flex_attn = False
+    _can_compile_fullgraph = True
+    _supports_attention_backend = True
+    _compatible_flash_implementations = ["MiniMaxAI/msa"]
+
+    @torch.no_grad()
+    def _init_weights(self, module):
+        PreTrainedModel._init_weights(self, module)
+        std = getattr(self.config, "initializer_range", 0.02)
+        if isinstance(module, MiniMaxM4Experts):
+            init.normal_(module.gate_up_proj, mean=0.0, std=std)
+            init.normal_(module.down_proj, mean=0.0, std=std)
+        elif isinstance(module, MiniMaxM4TopKRouter):
+            init.normal_(module.weight, mean=0.0, std=std)
+            init.zeros_(module.e_score_correction_bias)
+        elif isinstance(module, MiniMaxM4RMSNorm):
+            init.zeros_(module.weight)
+        elif isinstance(module, MiniMaxM4Indexer):
+            init.zeros_(module.probe)
+
+
+class MiniMaxM4TextModel(MiniMaxM2Model):
+    config: MiniMaxM4TextConfig
+
+    def __init__(self, config: MiniMaxM4TextConfig):
+        super().__init__(config)
+        self.layers = nn.ModuleList([MiniMaxM4DecoderLayer(config, i) for i in range(config.num_hidden_layers)])
+        self.norm = MiniMaxM4RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Cache | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> MoeModelOutputWithPast:
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+
+        if use_cache and past_key_values is None:
+            past_key_values = DynamicCache(config=self.config)
+
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+
+        if position_ids is None:
+            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+            position_ids = position_ids.unsqueeze(0)
+
+        if isinstance(attention_mask, dict):
+            causal_mask = next(iter(attention_mask.values()))
+        else:
+            causal_mask = create_causal_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                position_ids=position_ids,
+            )
+
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)
+
+        # MSA 2 indexer lookahead: each layer `n` feeds its Index Branch from the pre-MoE residual
+        # `x'_{n-m}` of layer `n-m` (m = `index_lookahead_layers`). We keep a rolling buffer of the last
+        # `m` pre-MoE residuals emitted by the decoder layers and hand the oldest one to layer `n`. The
+        # first `m` layers have no predecessor at distance `m` and receive `None`, which makes them fall
+        # back to their own residual stream inside `MiniMaxM4DecoderLayer`. Setting
+        # `index_lookahead_layers=0` disables the buffer entirely and restores MSA 1.
+        # `position_ids` is threaded to every layer so the sparse layers' lightning indexer can anchor
+        # block selection to each query's content position (see `MiniMaxM4Indexer`).
+        lookahead = int(getattr(self.config, "index_lookahead_layers", 0))
+        pre_moe_residuals: deque[torch.Tensor] = deque(maxlen=lookahead) if lookahead > 0 else deque()
+        for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+            indexer_hidden_states = pre_moe_residuals[0] if (lookahead > 0 and layer_idx >= lookahead) else None
+            hidden_states, pre_moe_residual = decoder_layer(
+                hidden_states,
+                attention_mask=causal_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                use_cache=use_cache,
+                position_embeddings=position_embeddings,
+                indexer_hidden_states=indexer_hidden_states,
+                **kwargs,
+            )
+            if lookahead > 0:
+                pre_moe_residuals.append(pre_moe_residual)
+
+        hidden_states = self.norm(hidden_states)
+
+        return MoeModelOutputWithPast(
+            last_hidden_state=hidden_states,
+            past_key_values=past_key_values,
+        )
+
+
+class MiniMaxM4ForCausalLM(MiniMaxM2ForCausalLM):
+    config: MiniMaxM4TextConfig
+    _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
+
+    def __init__(self, config: MiniMaxM4TextConfig):
+        super().__init__(config)
+        self.model = MiniMaxM4TextModel(config)
+        self.post_init()
+
+
+class MiniMaxM4VisionEmbeddings(Qwen2_5_VisionPatchEmbed):
+    """Patch embedding, identical to [`Qwen2_5_VisionPatchEmbed`] (reads its dims from the vision
+    config). The upstream checkpoint stores the conv as `patch_embedding`, renamed to the
+    inherited `proj` in the conversion mapping."""
+
+    def __init__(self, config) -> None:
+        nn.Module.__init__(self)
+        self.patch_size = config.patch_size
+        self.temporal_patch_size = config.temporal_patch_size
+        self.in_channels = config.num_channels
+        self.embed_dim = config.hidden_size
+
+        kernel_size = [self.temporal_patch_size, self.patch_size, self.patch_size]
+        self.proj = nn.Conv3d(
+            self.in_channels, self.embed_dim, kernel_size=kernel_size, stride=kernel_size, bias=False
+        )
+
+
+class MiniMaxM43DRotaryEmbedding(nn.Module):
+    r"""3D RoPE for the vision tower: each patch is rotated by its `(T, H, W)` grid position.
+
+    `2 * (head_dim // 2)` rotary dims are split evenly across the three axes (each rounded
+    down to a multiple of 2), giving `axis_dim` dims per axis and `axis_dim // 2` frequencies::
+
+        |<------------------ rotated (3 * axis_dim) ------------------>|<- pass ->|
+        +--------------------+--------------------+--------------------+----------+
+        |     T  (frames)    |      H  (rows)     |      W  (cols)     |          |
+        |      axis_dim      |      axis_dim      |      axis_dim      |          |
+        +--------------------+--------------------+--------------------+----------+
+
+    Each axis' coordinate scales its own band of frequencies; the bands are concatenated as
+    `T|H|W` and duplicated via `cat([f, f])` to pair with the half-rotation in
+    `apply_rotary_pos_emb_vision`. Any head dims past `3 * axis_dim` are left unrotated.
+    """
+
+    def __init__(self, head_dim: int, theta: float = 10000.0, spatial_merge_size: int = 1):
+        super().__init__()
+        # `2 * (head_dim // 2)` rotary dims are split evenly across T/H/W, each axis rounded
+        # down to a multiple of 2. With head_dim=80 that is 26 dims/axis (39 freqs total); the
+        # remaining `head_dim - 3 * axis_dim` dims are never rotated (they pass through).
+        rope_dims = 2 * (head_dim // 2)
+        self.axis_dim = 2 * ((rope_dims // 3) // 2)
+        self.spatial_merge_size = spatial_merge_size
+        self.theta = theta
+
+    def forward(
+        self, grid_thw: torch.Tensor, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m = self.spatial_merge_size
+        coords = []
+        for t, h, w in grid_thw.tolist():
+            hi = torch.arange(h).unsqueeze(1).expand(-1, w)
+            hi = hi.reshape(h // m, m, w // m, m).permute(0, 2, 1, 3).flatten()
+            wi = torch.arange(w).unsqueeze(0).expand(h, -1)
+            wi = wi.reshape(h // m, m, w // m, m).permute(0, 2, 1, 3).flatten()
+            ti = torch.arange(t).repeat_interleave(h * w)
+            coords.append(torch.stack([ti, hi.repeat(t), wi.repeat(t)], dim=-1))
+        coords = torch.cat(coords).to(device=device, dtype=torch.float32)
+
+        # meta device init was having trouble when it was registered. TODO standardize?
+        inv_freq = 1.0 / (
+            self.theta ** (torch.arange(0, self.axis_dim, 2, dtype=torch.float32, device=device) / self.axis_dim)
+        )
+        freqs = torch.cat([coords[:, i : i + 1] * inv_freq for i in range(3)], dim=-1)
+        emb = torch.cat([freqs, freqs], dim=-1)
+        return emb.cos().to(dtype), emb.sin().to(dtype)
+
+
+def rotate_half(x):
+    """Rotates half the hidden dims of the input."""
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rotary_pos_emb_vision(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Only the first `rot_dim` head dims carry 3D RoPE; the tail passes through untouched.
+    rot_dim = cos.shape[-1]
+    cos, sin = cos[None, :, None, :], sin[None, :, None, :]
+    q_rot, q_pass = q[..., :rot_dim], q[..., rot_dim:]
+    k_rot, k_pass = k[..., :rot_dim], k[..., rot_dim:]
+    q_rot = q_rot * cos + rotate_half(q_rot) * sin
+    k_rot = k_rot * cos + rotate_half(k_rot) * sin
+    return torch.cat([q_rot, q_pass], dim=-1), torch.cat([k_rot, k_pass], dim=-1)
+
+
+class MiniMaxM4VisionAttention(CLIPAttention):
+    """CLIP-style vision attention; the only difference from [`CLIPAttention`] is
+    that queries and keys are rotated by the tower's 3D RoPE before the
+    (interface-dispatched) scaled dot-product attention."""
+
+    def __init__(self, config: MiniMaxM4VisionConfig):
+        super().__init__(config)
+        # The vision tower has no grouped-query attention; the shared eager kernel
+        # still expects this attribute to drive its (no-op) `repeat_kv`.
+        self.num_key_value_groups = 1
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+
+        queries = self.q_proj(hidden_states).view(hidden_shape)
+        keys = self.k_proj(hidden_states).view(hidden_shape)
+        values = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+
+        cos, sin = position_embeddings
+        queries, keys = apply_rotary_pos_emb_vision(queries, keys, cos, sin)
+        queries, keys = queries.transpose(1, 2), keys.transpose(1, 2)
+
+        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, eager_attention_forward
+        )
+        attn_output, attn_weights = attention_interface(
+            self,
+            queries,
+            keys,
+            values,
+            attention_mask,
+            scaling=self.scale,
+            dropout=0.0 if not self.training else self.dropout,
+            **kwargs,
+        )
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        return self.out_proj(attn_output), attn_weights
+
+
+class MiniMaxM4VisionMLP(CLIPMLP):
+    pass
+
+
+# 3D-RoPE `position_embeddings` pass via `**kwargs` for simplicity
+class MiniMaxM4VisionEncoderLayer(CLIPEncoderLayer):
+    def __init__(self, config: MiniMaxM4VisionConfig):
+        super().__init__(config)
+        self.self_attn = MiniMaxM4VisionAttention(config)
+        self.mlp = MiniMaxM4VisionMLP(config)
+
+
+@auto_docstring
+class MiniMaxM4VisionModel(MiniMaxM4PreTrainedModel):
+    """CLIP-like vision tower with Conv3d patch embed + 3D RoPE."""
+
+    config: MiniMaxM4VisionConfig
+    main_input_name = "pixel_values"
+    _can_record_outputs = {
+        "hidden_states": MiniMaxM4VisionEncoderLayer,
+        "attentions": MiniMaxM4VisionAttention,
+    }
+
+    def __init__(self, config: MiniMaxM4VisionConfig):
+        super().__init__(config)
+        self.embeddings = MiniMaxM4VisionEmbeddings(config)
+        self.pre_layrnorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
+        self.layers = nn.ModuleList([MiniMaxM4VisionEncoderLayer(config) for _ in range(config.num_hidden_layers)])
+        head_dim = config.hidden_size // config.num_attention_heads
+        self.rotary_emb = MiniMaxM43DRotaryEmbedding(
+            head_dim, theta=config.rope_parameters["rope_theta"], spatial_merge_size=config.spatial_merge_size
+        )
+        self.post_init()
+
+    @merge_with_config_defaults
+    @capture_outputs
+    @auto_docstring
+    def forward(
+        self, pixel_values: torch.Tensor, image_grid_thw: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
+    ) -> BaseModelOutputWithPooling:
+        r"""
+        image_grid_thw (`torch.Tensor` of shape `(num_images, 3)`):
+            The temporal, height and width of feature shape of each image.
+        """
+        embeds = self.embeddings(pixel_values).to(self.pre_layrnorm.weight.dtype)
+        cos, sin = self.rotary_emb(image_grid_thw, device=embeds.device, dtype=embeds.dtype)
+        hidden_states = self.pre_layrnorm(embeds).unsqueeze(0)
+        for layer in self.layers:
+            hidden_states = layer(hidden_states, attention_mask=None, position_embeddings=(cos, sin), **kwargs)
+        return BaseModelOutputWithPooling(last_hidden_state=hidden_states, pooler_output=hidden_states[:, 0])
+
+
+class MiniMaxM4MultiModalProjector(nn.Module):
+    """Projects each vision patch from `vision_config.hidden_size` to `text_config.hidden_size`
+    (GELU MLP), then groups `spatial_merge_size**2` neighbouring patches into the channel dim and
+    fuses them back to a single `text_config.hidden_size` token with a second GELU MLP."""
+
+    def __init__(self, config: MiniMaxM4Config):
+        super().__init__()
+        text_hidden = config.text_config.hidden_size
+        self.spatial_merge_size = config.vision_config.spatial_merge_size
+        self.linear_1 = nn.Linear(config.vision_config.hidden_size, config.projector_hidden_size, bias=True)
+        self.act = ACT2FN["gelu"]
+        self.linear_2 = nn.Linear(config.projector_hidden_size, text_hidden, bias=True)
+        self.merge_linear_1 = nn.Linear(config.merged_hidden_size, config.projector_hidden_size, bias=True)
+        self.merge_act = ACT2FN["gelu"]
+        self.merge_linear_2 = nn.Linear(config.projector_hidden_size, text_hidden, bias=True)
+
+    def forward(self, image_features: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.linear_2(self.act(self.linear_1(image_features)))
+        hidden_states = hidden_states.reshape(hidden_states.shape[0] // (self.spatial_merge_size**2), -1)
+        return self.merge_linear_2(self.merge_act(self.merge_linear_1(hidden_states)))
+
+
+class MiniMaxM4ModelOutputWithPast(LlavaModelOutputWithPast):
+    r"""
+    past_key_values (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
+        It is a [`~cache_utils.Cache`] instance. For more details, see our [kv cache guide](https://huggingface.co/docs/transformers/en/kv_cache).
+
+        Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
+        `past_key_values` input) to speed up sequential decoding.
+    image_hidden_states (`torch.FloatTensor`, *optional*):
+        A `torch.FloatTensor` of size `(num_image_patches, hidden_size)`.
+        image_hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
+    video_hidden_states (`torch.FloatTensor`, *optional*):
+        A `torch.FloatTensor` of size `(num_video_patches, hidden_size)`.
+        video_hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
+    """
+
+    video_hidden_states: torch.FloatTensor | None = None
+
+
+class MiniMaxM4CausalLMOutputWithPast(LlavaCausalLMOutputWithPast):
+    r"""
+    loss (`torch.FloatTensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
+        Language modeling loss (for next-token prediction).
+    logits (`torch.FloatTensor` of shape `(batch_size, sequence_length, config.vocab_size)`):
+        Prediction scores of the language modeling head (scores for each vocabulary token before SoftMax).
+    past_key_values (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
+        It is a [`~cache_utils.Cache`] instance. For more details, see our [kv cache guide](https://huggingface.co/docs/transformers/en/kv_cache).
+
+        Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
+        `past_key_values` input) to speed up sequential decoding.
+    image_hidden_states (`torch.FloatTensor`, *optional*):
+        A `torch.FloatTensor` of size `(num_image_patches, hidden_size)`.
+        image_hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
+    video_hidden_states (`torch.FloatTensor`, *optional*):
+        A `torch.FloatTensor` of size `(num_video_patches, hidden_size)`.
+        video_hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
+    """
+
+    video_hidden_states: torch.FloatTensor | None = None
+
+
+@auto_docstring(custom_intro="MiniMax M4 backbone (vision + projector + text), without LM head.")
+class MiniMaxM4Model(LlavaModel):
+    config: MiniMaxM4Config
+
+    def __init__(self, config: MiniMaxM4Config):
+        super().__init__(config)
+        self.vision_tower = MiniMaxM4VisionModel(config.vision_config)
+        self.multi_modal_projector = MiniMaxM4MultiModalProjector(config)
+        self.language_model = MiniMaxM4TextModel(config.text_config)
+        self.post_init()
+
+    def get_image_features(
+        self,
+        pixel_values: torch.FloatTensor,
+        image_grid_thw: torch.Tensor,
+        **kwargs,
+    ) -> BaseModelOutputWithPooling:
+        r"""
+        image_grid_thw (`torch.Tensor` of shape `(num_images, 3)`, *optional*):
+            The temporal, height and width of each image's feature grid, used to build the vision 3D RoPE
+            and to merge patch features.
+        """
+        # Return the raw vision-tower output (so callers can inspect hidden states /
+        # attentions) while stashing the projected + spatially-merged features —
+        # ready to scatter into the text embeddings — in `pooler_output`.
+        vision_outputs = self.vision_tower(pixel_values=pixel_values, image_grid_thw=image_grid_thw, **kwargs)
+        vision_outputs.pooler_output = self.multi_modal_projector(vision_outputs.last_hidden_state.squeeze(0))
+        return vision_outputs
+
+    @merge_with_config_defaults
+    @can_return_tuple
+    @auto_docstring(
+        custom_intro="Obtains video last hidden states from the vision tower and apply multimodal projection."
+    )
+    def get_video_features(
+        self,
+        pixel_values_videos: torch.FloatTensor,
+        video_grid_thw: torch.Tensor,
+        **kwargs,
+    ) -> BaseModelOutputWithPooling:
+        r"""
+        pixel_values_videos (`torch.FloatTensor`):
+            The tensors corresponding to the input video frames.
+        video_grid_thw (`torch.Tensor` of shape `(num_videos, 3)`, *optional*):
+            The temporal, height and width of each video's feature grid, used to build the vision 3D RoPE
+            and to merge patch features.
+        """
+        # Video frames flow through the same vision pipeline as images (the tower is
+        # grid-agnostic); only the placeholder token they scatter into differs.
+        vision_outputs = self.vision_tower(pixel_values=pixel_values_videos, image_grid_thw=video_grid_thw, **kwargs)
+        vision_outputs.pooler_output = self.multi_modal_projector(vision_outputs.last_hidden_state.squeeze(0))
+        return vision_outputs
+
+    def get_placeholder_mask(
+        self,
+        input_ids: torch.LongTensor,
+        inputs_embeds: torch.FloatTensor,
+        image_features: torch.FloatTensor | None = None,
+        video_features: torch.FloatTensor | None = None,
+    ):
+        """
+        Obtains the image/video placeholder masks from `input_ids` or `inputs_embeds`, and checks that the
+        placeholder token count matches the multimodal feature length. Raises if they differ.
+        """
+        if input_ids is None:
+            special_image_mask = inputs_embeds == self.get_input_embeddings()(
+                torch.tensor(self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
+            )
+            special_image_mask = special_image_mask.all(-1)
+            special_video_mask = inputs_embeds == self.get_input_embeddings()(
+                torch.tensor(self.config.video_token_id, dtype=torch.long, device=inputs_embeds.device)
+            )
+            special_video_mask = special_video_mask.all(-1)
+        else:
+            special_image_mask = input_ids == self.config.image_token_id
+            special_video_mask = input_ids == self.config.video_token_id
+
+        n_image_tokens = special_image_mask.sum()
+        special_image_mask = special_image_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
+        if image_features is not None:
+            torch_compilable_check(
+                inputs_embeds[special_image_mask].numel() == image_features.numel(),
+                f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {image_features.shape[0]}",
+            )
+
+        n_video_tokens = special_video_mask.sum()
+        special_video_mask = special_video_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
+        if video_features is not None:
+            torch_compilable_check(
+                inputs_embeds[special_video_mask].numel() == video_features.numel(),
+                f"Video features and video tokens do not match, tokens: {n_video_tokens}, features: {video_features.shape[0]}",
+            )
+        return special_image_mask, special_video_mask
+
+    @can_return_tuple
+    @auto_docstring
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        pixel_values: torch.FloatTensor | None = None,
+        pixel_values_videos: torch.FloatTensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        video_grid_thw: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Cache | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | MiniMaxM4ModelOutputWithPast:
+        r"""
+        image_grid_thw (`torch.Tensor` of shape `(num_images, 3)`, *optional*):
+            The temporal, height and width of each image's feature grid, used to build the vision 3D RoPE
+            and to merge patch features.
+        video_grid_thw (`torch.Tensor` of shape `(num_videos, 3)`, *optional*):
+            The temporal, height and width of each video's feature grid, used to build the vision 3D RoPE
+            and to merge patch features.
+        """
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+
+        if inputs_embeds is None:
+            inputs_embeds = self.get_input_embeddings()(input_ids)
+
+        image_features = None
+        if pixel_values is not None:
+            image_features = self.get_image_features(
+                pixel_values=pixel_values, image_grid_thw=image_grid_thw
+            ).pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+
+        video_features = None
+        if pixel_values_videos is not None:
+            video_features = self.get_video_features(
+                pixel_values_videos=pixel_values_videos, video_grid_thw=video_grid_thw
+            ).pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+
+        image_mask, video_mask = self.get_placeholder_mask(
+            input_ids, inputs_embeds, image_features=image_features, video_features=video_features
+        )
+        if image_features is not None:
+            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_features)
+        if video_features is not None:
+            inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_features)
+
+        outputs = self.language_model(
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
+        )
+
+        return MiniMaxM4ModelOutputWithPast(
+            last_hidden_state=outputs.last_hidden_state,
+            past_key_values=outputs.past_key_values,
+            hidden_states=getattr(outputs, "hidden_states", None),
+            attentions=getattr(outputs, "attentions", None),
+            image_hidden_states=image_features,
+            video_hidden_states=video_features,
+        )
+
+
+@auto_docstring(custom_intro="MiniMax M4 full model with LM head (text + vision).")
+class MiniMaxM4ForConditionalGeneration(LlavaForConditionalGeneration):
+    config: MiniMaxM4Config
+
+    def get_image_features(self, pixel_values, image_grid_thw, **kwargs):
+        r"""
+        image_grid_thw (`torch.Tensor` of shape `(num_images, 3)`, *optional*):
+            The temporal, height and width of each image's feature grid, used to build the vision 3D RoPE
+            and to merge patch features.
+        """
+        return self.model.get_image_features(pixel_values, image_grid_thw, **kwargs)
+
+    def get_video_features(self, pixel_values_videos, video_grid_thw, **kwargs):
+        r"""
+        pixel_values_videos (`torch.FloatTensor`):
+            The tensors corresponding to the input video frames.
+        video_grid_thw (`torch.Tensor` of shape `(num_videos, 3)`, *optional*):
+            The temporal, height and width of each video's feature grid, used to build the vision 3D RoPE
+            and to merge patch features.
+        """
+        return self.model.get_video_features(pixel_values_videos, video_grid_thw, **kwargs)
+
+    @can_return_tuple
+    @auto_docstring
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        pixel_values: torch.FloatTensor | None = None,
+        pixel_values_videos: torch.FloatTensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        video_grid_thw: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Cache | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        labels: torch.LongTensor | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | MiniMaxM4CausalLMOutputWithPast:
+        r"""
+        image_grid_thw (`torch.Tensor` of shape `(num_images, 3)`, *optional*):
+            The temporal, height and width of each image's feature grid, used to build the vision 3D RoPE
+            and to merge patch features.
+        video_grid_thw (`torch.Tensor` of shape `(num_videos, 3)`, *optional*):
+            The temporal, height and width of each video's feature grid, used to build the vision 3D RoPE
+            and to merge patch features.
+        """
+        outputs = self.model(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            pixel_values_videos=pixel_values_videos,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
+        )
+        hidden_states = outputs.last_hidden_state
+        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        logits = self.lm_head(hidden_states[:, slice_indices, :])
+
+        loss = None
+        if labels is not None:
+            loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size)
+
+        return MiniMaxM4CausalLMOutputWithPast(
+            loss=loss,
+            logits=logits,
+            past_key_values=outputs.past_key_values,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            image_hidden_states=outputs.image_hidden_states,
+            video_hidden_states=outputs.video_hidden_states,
+        )
+
+    def prepare_inputs_for_generation(
+        self,
+        input_ids,
+        past_key_values=None,
+        inputs_embeds=None,
+        pixel_values=None,
+        pixel_values_videos=None,
+        attention_mask=None,
+        logits_to_keep=None,
+        is_first_iteration=False,
+        **kwargs,
+    ):
+        # Overwritten -- pixel inputs are merged into the cache on the first step, so we
+        # only forward them once (image and video alike).
+        model_inputs = super().prepare_inputs_for_generation(
+            input_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            logits_to_keep=logits_to_keep,
+            is_first_iteration=is_first_iteration,
+            **kwargs,
+        )
+
+        if is_first_iteration or not kwargs.get("use_cache", True):
+            model_inputs["pixel_values"] = pixel_values
+            model_inputs["pixel_values_videos"] = pixel_values_videos
+
+        return model_inputs
+
+
+class MiniMaxM4ProcessorKwargs(Qwen2VLProcessorKwargs):
+    _defaults = {
+        "videos_kwargs": {"do_resize": False, "return_metadata": True},
+    }
+
+
+class MiniMaxM4Processor(Qwen2VLProcessor):
+    """Combines tokenizer + image_processor + video_processor for MiniMax M4.
+
+    Expands `IMAGE_TOKEN` / `VIDEO_TOKEN` markers in the prompt into the matching
+    number of placeholder tokens (one per merged patch), wrapped in `VISION_START_TOKEN`
+    / `VISION_END_TOKEN` brackets. Video chunks are additionally prefixed with a
+    `]<]{seconds} seconds[>[` timestamp marker per frame when metadata is available.
+    """
+
+    valid_processor_kwargs = MiniMaxM4ProcessorKwargs
+
+    IMAGE_TOKEN = "]<]image[>["
+    VIDEO_TOKEN = "]<]video[>["
+    VISION_START_TOKEN = "]<]start of image[>["
+    VISION_END_TOKEN = "]<]end of image[>["
+
+    def __init__(self, image_processor=None, tokenizer=None, video_processor=None, chat_template=None, **kwargs):
+        super().__init__(image_processor, tokenizer, video_processor, chat_template=chat_template)
+        self.image_token = self.IMAGE_TOKEN
+        self.video_token = self.VIDEO_TOKEN
+        self.image_token_id = tokenizer.convert_tokens_to_ids(self.IMAGE_TOKEN) if tokenizer else None
+        self.video_token_id = tokenizer.convert_tokens_to_ids(self.VIDEO_TOKEN) if tokenizer else None
+        self.vision_start_token_id = tokenizer.convert_tokens_to_ids(self.VISION_START_TOKEN) if tokenizer else None
+        self.vision_end_token_id = tokenizer.convert_tokens_to_ids(self.VISION_END_TOKEN) if tokenizer else None
+
+    def replace_image_token(self, image_inputs: dict, image_idx: int) -> str:
+        merge_length = self.image_processor.merge_size**2
+        num_image_tokens = int(image_inputs["image_grid_thw"][image_idx].prod() // merge_length)
+        return self.VISION_START_TOKEN + self.IMAGE_TOKEN * num_image_tokens + self.VISION_END_TOKEN
+
+    def replace_video_token(self, video_inputs: dict, video_idx: int) -> str:
+        merge_length = self.video_processor.merge_size**2
+        grid_thw = video_inputs["video_grid_thw"][video_idx]
+        grid_t = int(grid_thw[0])
+        frame_seqlen = int(grid_thw[1:].prod() // merge_length)
+        metadata = video_inputs.get("video_metadata", [None] * (video_idx + 1))[video_idx]
+        temporal_patch_size = self.video_processor.temporal_patch_size
+        chunk = ""
+        for frame in range(grid_t):
+            if (
+                metadata is not None
+                and getattr(metadata, "fps", None) is not None
+                and getattr(metadata, "frames_indices", None) is not None
+            ):
+                ts = (
+                    metadata.frames_indices[min(frame * temporal_patch_size, len(metadata.frames_indices) - 1)]
+                    / metadata.fps
+                )
+                chunk += f"]<]{ts:.1f} seconds[>["
+            chunk += self.VISION_START_TOKEN + self.VIDEO_TOKEN * frame_seqlen + self.VISION_END_TOKEN
+        return chunk
+
+
+__all__ = [
+    "MiniMaxM4Config",
+    "MiniMaxM4TextConfig",
+    "MiniMaxM4VisionConfig",
+    "MiniMaxM4ForCausalLM",
+    "MiniMaxM4ForConditionalGeneration",
+    "MiniMaxM4Model",
+    "MiniMaxM4PreTrainedModel",
+    "MiniMaxM4Processor",
+    "MiniMaxM4TextModel",
+    "MiniMaxM4VisionModel",
+]
